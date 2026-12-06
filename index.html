@@ -514,7 +514,7 @@ async function addIsbn(raw, origin){
     toast(`Déjà dans l'inventaire : quantité ${existing.qte}`, "Annuler", () => { existing.qte = Math.max(0, existing.qte-1); touch(existing); save(); render(); showLast(isbn); });
     return;
   }
-  const b = { isbn, type: isBookCode(isbn) ? "Livre" : "Jouet", age:"", titre:"", auteurs:"", editeur:"", serie:"", tome:"", langue:"", prix:null, qte:1, etat:"Très bon état",
+  const b = { isbn, type: isBookCode(isbn) ? "Livre" : "Jouet", age:"", titre:"", auteurs:"", editeur:"", serie:"", tome:"", langue:"", prix:null, qte:1, etat:"Comme neuf",
     annee:"", couverture:"", couvertures:[], photo:false, resume:"", notes:"", sources:"", ajoute:new Date().toISOString(), loading:true };
   books.unshift(b); save(); render(); showLast(isbn);
   try { Object.assign(b, await lookupAny(isbn)); } catch(e){ /* reste à compléter */ }
@@ -573,7 +573,7 @@ function render(){
 function editorHtml(b, inDialog){
   const opt = (arr, v) => arr.map(x=>`<option${x===v?" selected":""}>${x}</option>`).join("");
   const bl = splitLangs(b.langue);
-  const langs = [...new Set(["Français","Anglais","Allemand","Espagnol","Italien","Arabe","Néerlandais","Portugais","Japonais", ...bl])];
+  const langs = [...new Set(["Français","Anglais","Allemand","Espagnol","Catalan","Italien","Grec","Russe","Arabe","Néerlandais","Portugais","Japonais", ...bl])];
   const t = typeOf(b), livre = t === "Livre";
   const br = livre ? { marque: "", ref: "" } : brandOf(b.isbn);
   const google = `https://www.google.com/search?q=${encodeURIComponent(br.ref ? `${br.marque} ${br.ref}` : (b.isbn + (b.titre ? " " + b.titre : "")))}`;
@@ -1065,7 +1065,7 @@ $("importCsv").addEventListener("change", async (e) => {
     const isbn = normalize(o.isbn); if(!isbn || books.some(b=>b.isbn===isbn)) return;
     if(o.couverture==="photo personnelle") o.couverture = ""; delete o.fichier;
     o.extras = String(o.photos || "").split(/\s+/).filter(u => /^https:/.test(u)).map(u => ({ id: (u.match(/[-\w]{25,}/) || [Date.now().toString(36)])[0], url: u })); delete o.photos;
-    books.push({ ...o, isbn, photo:false, couvertures: o.couverture ? [{src:"Import", url:o.couverture}] : [], prix: o.prix ? parsePrice(o.prix.replace(",",".")+"€") : null, qte: qn(o.qte), etat:o.etat||"Très bon état", loading:false }); added++; });
+    books.push({ ...o, isbn, photo:false, couvertures: o.couverture ? [{src:"Import", url:o.couverture}] : [], prix: o.prix ? parsePrice(o.prix.replace(",",".")+"€") : null, qte: qn(o.qte), etat:o.etat||"Comme neuf", loading:false }); added++; });
   save(); render(); scheduleSync(); toast(`${added} livre${added>1?"s":""} importé${added>1?"s":""}.`);
 });
 $("btnClear").onclick = (e) => {

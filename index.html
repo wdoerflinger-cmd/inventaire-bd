@@ -129,6 +129,16 @@ dialog .card{border:none}
 .toast button{min-height:32px;padding:4px 10px;background:transparent;color:var(--accent);border-color:var(--accent)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 /* Recadrage de la couverture */
+/* Import de photos en lot */
+.lot{display:flex;flex-direction:column;gap:10px;padding:14px;max-height:88dvh}
+.lot h3{margin:0;font:600 17px var(--font-display)}
+.lot ul{list-style:none;margin:0;padding:0;overflow:auto;display:flex;flex-direction:column;gap:8px;flex:1 1 auto}
+.lot li{display:grid;grid-template-columns:54px 1fr;gap:10px;align-items:center;border-bottom:1px solid var(--line);padding-bottom:8px}
+.lot li img{width:54px;aspect-ratio:3/4;object-fit:cover;border-radius:6px;border:1px solid var(--line)}
+.lot li .n{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lot li select{min-height:38px;padding:6px 8px;font-size:14px}
+.lot li.off img{opacity:.4}
+.lot .foot{display:grid;grid-template-columns:1fr 2fr;gap:8px}
 dialog.crop{width:min(640px,100vw);max-width:100vw;max-height:100dvh;margin:auto}
 @media (max-width:640px){dialog.crop{width:100vw;height:100dvh;border-radius:0}}
 .crop-in{display:flex;flex-direction:column;gap:10px;padding:14px max(14px,env(safe-area-inset-left,0px)) calc(14px + env(safe-area-inset-bottom,0px));height:100%}
@@ -206,6 +216,8 @@ dialog.crop{width:min(640px,100vw);max-width:100vw;max-height:100dvh;margin:auto
       <button id="btnZip">Télécharger les couvertures (ZIP)</button>
       <label class="btn ghost" for="importCsv">Importer un CSV</label>
       <input type="file" id="importCsv" accept=".csv,text/csv" hidden>
+      <label class="btn ghost" for="importPhotos">Importer des photos (ZIP)</label>
+      <input type="file" id="importPhotos" accept=".zip,application/zip,image/*" multiple hidden>
       <button class="danger" id="btnClear">Tout effacer</button>
     </div>
     <p class="hint">L'inventaire reste enregistré sur ce téléphone, dans ce navigateur. Téléchargez le CSV régulièrement comme sauvegarde.</p>
@@ -213,6 +225,12 @@ dialog.crop{width:min(640px,100vw);max-width:100vw;max-height:100dvh;margin:auto
 </main>
 
 <dialog id="dlg"><div id="dlgBody"></div></dialog>
+<dialog id="dlgLot"><div class="lot">
+  <h3>Photos à ajouter aux fiches</h3>
+  <p class="hint" id="lotMsg" style="margin:0"></p>
+  <ul id="lotList"></ul>
+  <div class="foot"><button type="button" id="lotCancel">Annuler</button><button type="button" class="primary" id="lotOk">Ajouter</button></div>
+</div></dialog>
 <dialog id="dlgCrop" class="crop"><div class="crop-in">
   <div class="crop-head"><strong>Recadrer la photo</strong><span class="crop-msg" id="cropMsg" aria-live="polite"></span></div>
   <div class="crop-stage" id="cropStage"><canvas id="cropCanvas"></canvas><svg id="cropSvg"></svg></div>
@@ -1095,7 +1113,8 @@ function detectQuad(cv, cnv){
     }
   } finally { mats.forEach(m => { try { m.delete(); } catch(_){} }); }
   if(!best || best.sc < 0.3 || best.low < 0.18) return null;
-  return best.q.map(p => ({ x: Math.min(1, Math.max(0, p.x / W)), y: Math.min(1, Math.max(0, p.y / H)) }));
+  const res = best.q.map(p => ({ x: Math.min(1, Math.max(0, p.x / W)), y: Math.min(1, Math.max(0, p.y / H)) }));
+  res.score = best.sc; return res;
 }
 function solve8(A, b){
   const n = 8, M = A.map((r,i) => [...r, b[i]]);
@@ -1282,6 +1301,84 @@ $("btnZip").onclick = async (e) => {
     toast(ko ? `${ok} couvertures dans le ZIP. ${ko} restent en lien dans le CSV (le site source bloque la copie).` : `${ok} couvertures dans le ZIP.`);
   } catch(_){ toast("Création du ZIP impossible. Vérifiez la connexion."); }
   finally { btn.disabled = false; btn.textContent = "Télécharger les couvertures (ZIP)"; }
+};
+/* ---------- Import de photos en lot (ZIP ou plusieurs images) ----------
+   Chaque photo est rangée dans la fiche dont le titre ressemble le plus à son nom de fichier
+   (ou dont l'ISBN figure dans le nom). On vérifie la liste, on corrige si besoin, puis tout part en « photos supplémentaires ». */
+const sansAccent = (t) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const MOTS_VIDES = new Set("le la les de des du un une et en el los las y del di il lo i a au aux l d n no avec con per".split(" "));
+const motsDe = (t) => sansAccent(t).replace(/[^a-z0-9]+/g, " ").split(" ").filter(w => w.length > 1 && !MOTS_VIDES.has(w) && !/^\d{1,2}$/.test(w));
+function devineFiche(nom){
+  const code = (nom.match(/\d{13}/) || [])[0];
+  if(code){ const b = books.find(x => x.isbn === code); if(b) return [{ b, sc: 1 }]; }
+  const m = motsDe(nom.replace(/\.[a-z]+$/i, ""));
+  return books.map(b => {
+    const t = motsDe(b.titre); if(!t.length || !m.length) return { b, sc: 0 };
+    const com = t.filter(w => m.some(x => x === w || (w.length > 4 && x.length > 4 && (x.startsWith(w.slice(0, 5)) || w.startsWith(x.slice(0, 5)))))).length;
+    // part du titre retrouvée dans le nom, et part du nom retrouvée dans le titre (un nom de fichier court, titre long)
+    const ct = com / t.length, cm = com / Math.min(m.length, 6);
+    return { b, sc: Math.max(ct, 0.8 * cm) + 0.15 * ct + com * 0.01 };
+  }).filter(x => x.sc > 0).sort((u, v) => v.sc - u.sc).slice(0, 5);
+}
+let lot = [];
+$("importPhotos").addEventListener("change", async (e) => {
+  const files = [...e.target.files]; e.target.value = ""; if(!files.length) return;
+  const imgs = [];
+  try {
+    for(const f of files){
+      if(/\.zip$/i.test(f.name) || f.type === "application/zip"){
+        await loadScript("https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js", "JSZip");
+        const z = await JSZip.loadAsync(f);
+        for(const ent of Object.values(z.files)){
+          if(ent.dir || !/\.(jpe?g|png|webp)$/i.test(ent.name) || /(^|\/)\./.test(ent.name)) continue;
+          const blob = await ent.async("blob"); imgs.push({ nom: ent.name.split("/").pop(), blob: new Blob([blob], { type: /png$/i.test(ent.name) ? "image/png" : "image/jpeg" }) });
+        }
+      } else if(/^image\//.test(f.type)) imgs.push({ nom: f.name, blob: f });
+    }
+  } catch(_){ toast("Impossible de lire ce fichier."); return; }
+  if(!imgs.length){ toast("Aucune photo trouvée dans ce fichier."); return; }
+  lot = imgs.map(x => { const g = devineFiche(x.nom); return { ...x, url: URL.createObjectURL(x.blob), cands: g, choix: g[0] && g[0].sc >= 0.5 ? g[0].b.isbn : "" }; });
+  const tous = [...books].sort((u, v) => sansAccent(u.titre).localeCompare(sansAccent(v.titre)));
+  const opt = (b, sel) => `<option value="${esc(b.isbn)}"${sel ? " selected" : ""}>${esc((b.titre || b.isbn).slice(0, 60))}</option>`;
+  $("lotList").innerHTML = lot.map((x, i) => {
+    const vus = new Set(x.cands.map(c => c.b.isbn));
+    return `<li class="${x.choix ? "" : "off"}" data-i="${i}"><img src="${x.url}" alt=""><div style="min-width:0">
+      <div class="n">${esc(x.nom)}</div>
+      <select data-i="${i}" aria-label="Fiche pour ${esc(x.nom)}">
+        <option value=""${x.choix ? "" : " selected"}>— Ne pas ajouter —</option>
+        ${x.cands.length ? `<optgroup label="Suggestions">${x.cands.map(c => opt(c.b, c.b.isbn === x.choix)).join("")}</optgroup>` : ""}
+        <optgroup label="Toutes les fiches">${tous.filter(b => !vus.has(b.isbn)).map(b => opt(b, false)).join("")}</optgroup>
+      </select></div></li>`;
+  }).join("");
+  majLot(); $("dlgLot").showModal();
+});
+function majLot(){
+  const n = lot.filter(x => x.choix).length, sans = lot.length - n;
+  $("lotOk").textContent = `Ajouter ${n} photo${n > 1 ? "s" : ""}`; $("lotOk").disabled = !n;
+  $("lotMsg").textContent = `${lot.length} photo${lot.length > 1 ? "s" : ""}` + (sans ? ` · ${sans} sans fiche trouvée : choisissez-la dans la liste, ou laissez « Ne pas ajouter ».` : " · toutes associées à une fiche. Vérifiez d'un coup d'œil.");
+}
+$("lotList").addEventListener("change", (e) => {
+  const sel = e.target.closest("select"); if(!sel) return;
+  const x = lot[+sel.dataset.i]; x.choix = sel.value; sel.closest("li").classList.toggle("off", !x.choix); majLot();
+});
+const finLot = () => { lot.forEach(x => URL.revokeObjectURL(x.url)); lot = []; $("dlgLot").close(); };
+$("lotCancel").onclick = finLot;
+$("lotOk").onclick = async () => {
+  let ok = 0, plein = []; const touches = new Set();
+  for(const x of lot){
+    const b = x.choix && books.find(y => y.isbn === x.choix); if(!b) continue;
+    if((b.extras || []).length >= MAX_EXTRAS){ plein.push(b.titre); continue; }
+    try {
+      const blob = await resizeToJpeg(x.blob, 1600);
+      const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 5), k = extraKey(b.isbn, id);
+      await photoPut(k, blob); photoUrls.set(k, URL.createObjectURL(blob));
+      b.extras = [...(b.extras || []), { id, url: "" }];
+      sync.extras = [...(sync.extras || []), k]; b.photosDirty = true; touch(b); touches.add(b.isbn); ok++;
+    } catch(_){}
+  }
+  saveSync(); save(); render(); touches.forEach(i => refreshEditors(i)); finLot();
+  toast(`${ok} photo${ok > 1 ? "s" : ""} ajoutée${ok > 1 ? "s" : ""}` + (plein.length ? ` · ${plein.length} fiche(s) déjà à ${MAX_EXTRAS} photos` : "") + ". Envoi vers le Sheet en cours.");
+  scheduleSync();
 };
 function parseCsv(text){
   text = text.replace(/^﻿/,""); const rows = []; let row = [], f = "", q = false;

@@ -109,6 +109,8 @@ ul.books .q{font-size:12px;color:var(--muted);font-weight:500}
 .covers button[aria-pressed="true"]{border-color:var(--accent);color:var(--ink)}
 .covers .snap{width:auto;min-width:112px;height:auto;white-space:normal;line-height:1.2;align-self:stretch;border-style:dashed;font-size:12px;color:var(--ink);padding:6px;text-align:center}
 textarea.resume{min-height:110px}
+.amz:empty{display:none}
+.amz{margin-top:-6px}
 .syncbtn{flex:1 1 100%;justify-content:flex-start;min-height:36px;padding:6px 12px;font-size:13px;font-weight:500;border-color:var(--line)}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--muted);flex:none}
 .dot.ok{background:var(--ok)}.dot.wait{background:var(--accent)}.dot.err{background:var(--danger)}
@@ -517,8 +519,9 @@ async function addIsbn(raw, origin){
   const b = { isbn, type: isBookCode(isbn) ? "Livre" : "Jouet", age:"", titre:"", auteurs:"", editeur:"", serie:"", tome:"", langue:"", prix:null, qte:1, etat:"Comme neuf",
     annee:"", couverture:"", couvertures:[], photo:false, resume:"", notes:"", sources:"", ajoute:new Date().toISOString(), loading:true };
   books.unshift(b); save(); render(); showLast(isbn);
-  try { Object.assign(b, await lookupAny(isbn)); } catch(e){ /* reste à compléter */ }
+  try { mergeLookup(b, await lookupAny(isbn)); } catch(e){ /* reste à compléter */ }
   b.loading = false; touch(b); save(); render(); if(lastIsbn===isbn) showLast(isbn);
+  if(!String(b.resume || "").trim()) resumeAmazon(b, false);
 }
 
 /* ---------- Rendu ---------- */
@@ -599,6 +602,7 @@ function editorHtml(b, inDialog){
       ${coverPicker(b)}
       ${extrasHtml(b)}
       <label class="field full"><span class="label">${livre?"Résumé":"Description"}</span><textarea class="resume" data-k="resume" placeholder="${b.loading?"Recherche…":(livre?"Pas de résumé trouvé. Vous pouvez recopier la 4e de couverture.":"Décrivez le jouet : contenu, pièces, piles…")}">${esc(b.resume)}</textarea></label>
+      <div class="field full amz">${amzHtml(b)}</div>
       <label class="field full"><span class="label">Notes</span><textarea data-k="notes">${esc(b.notes)}</textarea></label>
     </div>
     <div class="row">${inDialog?`<button class="primary" data-act="close">Fermer</button>`:""}
@@ -606,10 +610,62 @@ function editorHtml(b, inDialog){
       <button class="danger" data-act="del">Supprimer</button></div>
   </div>`;
 }
+/* Résumé manquant : le script Google va le chercher sur Amazon (amazon.es pour un livre en espagnol, etc.). */
+const amzPending = new Set();
+function amzHtml(b){
+  if(b.loading || String(b.resume || "").trim()) return "";
+  if(amzPending.has(b.isbn)) return `<span class="hint">Recherche du résumé sur Amazon…</span>`;
+  return sync.url ? `<button type="button" class="linkish" data-act="amz">Chercher le résumé sur Amazon</button>` : "";
+}
+async function resumeAmazon(b, manuel){
+  if(!b || !sync.url || !sync.token || amzPending.has(b.isbn)) return;
+  if(!navigator.onLine){ if(manuel) toast("Pas de connexion pour le moment."); return; }
+  amzPending.add(b.isbn); refreshEditors(b.isbn);
+  let msg = "";
+  try {
+    const j = await call("resume", { code: b.isbn, langue: b.langue || "" });
+    if(j.resume && !String(b.resume || "").trim()){                       // on n'écrase jamais un résumé saisi entre-temps
+      b.resume = j.resume; b.sources = [b.sources, j.source].filter(Boolean).join(", "); touch(b); save();
+      if(manuel) msg = "Résumé trouvé sur " + j.source;
+    } else if(!j.resume) msg = manuel ? "Pas de résumé trouvé sur Amazon." : "";
+  } catch(_){ msg = manuel ? "Amazon ne répond pas. Réessayez plus tard." : ""; }
+  amzPending.delete(b.isbn); render(); refreshEditors(b.isbn); if(msg) toast(msg);
+}
 function showLast(isbn){
   lastIsbn = isbn; const b = books.find(x=>x.isbn===isbn);
-  $("lastWrap").hidden = !b; if(b) $("last").innerHTML = editorHtml(b,false);
+  $("lastWrap").hidden = !b; if(b) patchHtml($("last"), editorHtml(b,false));
 }
+/* Met une fiche à jour sans la redessiner : le champ en cours de saisie garde le focus, donc le clavier reste ouvert
+   (avant, la synchro ou la fin d'une recherche remplaçait toute la fiche pendant qu'on tapait). */
+function patchHtml(root, html){
+  const tpl = document.createElement("template"); tpl.innerHTML = html; morph(root, tpl.content);
+}
+function morph(a, b){
+  const an = [...a.childNodes], bn = [...b.childNodes];
+  for(let i = 0; i < Math.max(an.length, bn.length); i++){
+    const x = an[i], y = bn[i];
+    if(!y){ x.remove(); continue; }
+    if(!x){ a.appendChild(y); continue; }
+    if(x.nodeType !== y.nodeType || x.nodeName !== y.nodeName || (x.nodeType === 1 && (x.dataset.k !== y.dataset.k || x.dataset.li !== y.dataset.li || x.dataset.isbn !== y.dataset.isbn || x.dataset.act !== y.dataset.act))){ a.replaceChild(y, x); continue; }
+    if(x.nodeType !== 1){ if(x.nodeValue !== y.nodeValue) x.nodeValue = y.nodeValue; continue; }
+    if(x.dataset.armed) continue;                                            // bouton « Confirmer la suppression » en attente
+    for(const at of [...x.attributes]) if(!y.hasAttribute(at.name)) x.removeAttribute(at.name);
+    for(const at of [...y.attributes]) if(x.getAttribute(at.name) !== at.value) x.setAttribute(at.name, at.value);
+    const active = x === document.activeElement;
+    if(x.tagName === "TEXTAREA"){ if(!active && x.value !== y.textContent) x.value = y.textContent; continue; }
+    if(x.tagName === "INPUT"){ const v = y.getAttribute("value") ?? ""; if(!active && x.value !== v) x.value = v; continue; }
+    morph(x, y);
+    if(x.tagName === "SELECT" && !active){ const o = y.querySelector("option[selected]") || y.querySelector("option"); const v = o ? (o.getAttribute("value") ?? o.textContent) : ""; if(x.value !== v) x.value = v; }
+  }
+}
+/* Résultat d'une recherche : ne remplace pas ce que l'utilisateur a tapé pendant qu'elle tournait. */
+const typedWhileLoading = new Map();
+function mergeLookup(b, r){
+  const typed = typedWhileLoading.get(b.isbn) || new Set(); typedWhileLoading.delete(b.isbn);
+  for(const k of Object.keys(r)) if(!typed.has(k)) b[k] = r[k];
+}
+let listTimer;
+function renderSoon(){ clearTimeout(listTimer); listTimer = setTimeout(render, 600); }
 function bindEditor(root){
   root.addEventListener("input", (e)=>{
     const k = e.target.dataset.k; if(!k) return;
@@ -619,7 +675,8 @@ function bindEditor(root){
       v = [...new Set([...e.target.closest(".card").querySelectorAll('select[data-k="langue"]')].map(x => x.value).filter(Boolean))].join(", ");
     if(k==="prix") v = v.trim()==="" ? null : (parsePrice(v.replace(",",".")+"€") ?? b.prix);
     if(k==="qte"){ if(v.trim()==="") return; v = Math.max(0, parseInt(v,10)||0); }
-    b[k] = v; touch(b, 4000); save(); render();
+    if(b.loading){ if(!typedWhileLoading.has(isbn)) typedWhileLoading.set(isbn, new Set()); typedWhileLoading.get(isbn).add(k); }
+    b[k] = v; touch(b, 4000); save(); renderSoon();          // la liste se redessine quand on fait une pause, pas à chaque lettre
     if(k==="type") refreshEditors(isbn);                // les champs de la fiche changent avec le type
   });
   root.addEventListener("click", async (e)=>{
@@ -650,14 +707,16 @@ function bindEditor(root){
     }
     if(act==="retry" && b){
       b.loading = true; render(); refreshEditors(isbn);
-      try { const r = await lookupAny(isbn); delete r.type; if(b.notes) delete r.notes; for(const k of Object.keys(r)) if(r[k]!=="" && r[k]!=null) b[k]=r[k]; } catch(_){}
+      try { const r = await lookupAny(isbn); delete r.type; if(b.notes) delete r.notes; for(const k of Object.keys(r)) if(r[k]==="" || r[k]==null) delete r[k]; mergeLookup(b, r); } catch(_){}
       b.loading = false; touch(b); save(); render(); refreshEditors(isbn);
+      if(!String(b.resume || "").trim()) resumeAmazon(b, false);
     }
+    if(act==="amz" && b){ resumeAmazon(b, true); return; }
   });
 }
 function refreshEditors(isbn){
   if(lastIsbn===isbn) showLast(isbn);
-  if($("dlg").open && $("dlgBody").firstElementChild?.dataset.isbn===isbn) $("dlgBody").innerHTML = editorHtml(books.find(x=>x.isbn===isbn), true);
+  if($("dlg").open && $("dlgBody").firstElementChild?.dataset.isbn===isbn) patchHtml($("dlgBody"), editorHtml(books.find(x=>x.isbn===isbn), true));
 }
 bindEditor($("last")); bindEditor($("dlgBody"));
 $("list").addEventListener("click", (e)=>{ const li = e.target.closest("li[data-isbn]"); if(!li) return;
@@ -791,77 +850,252 @@ function orderPts(p){
   const bySum = [...p].sort((a,b) => (a.x+a.y) - (b.x+b.y)), byDiff = [...p].sort((a,b) => (a.y-a.x) - (b.y-b.x));
   return [bySum[0], byDiff[0], bySum[3], byDiff[3]]; // haut-gauche, haut-droite, bas-droite, bas-gauche
 }
+/* Détection des bords d'un livre ou d'une boîte.
+   Principe : un livre est un rectangle (vu un peu en perspective). On génère beaucoup de quadrilatères candidats
+   (droites détectées deux à deux, contours de zones), on écarte ceux qui ne ressemblent pas à un rectangle
+   (angles, côtés opposés, proportions), puis on note les autres : chaque côté doit suivre un vrai bord
+   (gradient fort et bien orienté) avec une différence de couleur entre l'intérieur et l'extérieur. */
 function detectQuad(cv, cnv){
-  const W = cnv.width, H = cnv.height, area = W * H, mats = [];
+  const W = cnv.width, H = cnv.height, area = W * H, diag = Math.hypot(W, H), mn = Math.min(W, H), mats = [];
   const keep = (m) => { mats.push(m); return m; };
-  const rect = (n) => keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(n, n)));
-  let best = null, bestScore = 0;
+  const K = (n) => keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(n, n)));
+  const polyArea = (q) => Math.abs(q.reduce((s,p,i) => { const n = q[(i+1)%4]; return s + p.x*n.y - n.x*p.y; }, 0)) / 2;
+  const inter = (p1, p2, p3, p4) => { const d = (p1.x-p2.x)*(p3.y-p4.y) - (p1.y-p2.y)*(p3.x-p4.x); if(Math.abs(d) < 1e-9) return null;
+    const a1 = p1.x*p2.y - p1.y*p2.x, a2 = p3.x*p4.y - p3.y*p4.x; return { x: (a1*(p3.x-p4.x) - (p1.x-p2.x)*a2)/d, y: (a1*(p3.y-p4.y) - (p1.y-p2.y)*a2)/d }; };
+  let best = null;
   try {
-    const src = keep(cv.imread(cnv)), gray = keep(new cv.Mat());
-    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
-    cv.GaussianBlur(gray, gray, new cv.Size(5,5), 0);
-    // Carte des bords (sensible) qui sert à noter chaque quadrilatère candidat.
-    const ed = keep(new cv.Mat()); cv.Canny(gray, ed, 20, 60); cv.dilate(ed, ed, rect(3), new cv.Point(-1,-1), 2);
-    const edges = ed.data;
-    const onEdge = (x, y) => { x = Math.round(x); y = Math.round(y); return x >= 0 && y >= 0 && x < W && y < H && edges[y*W + x] > 0; };
-    const support = (q) => { const f = [];
-      for(let i = 0; i < 4; i++){ const a = q[i], b = q[(i+1)%4]; let hit = 0; for(let k = 1; k < 40; k++){ const t = k/40; if(onEdge(a.x+(b.x-a.x)*t, a.y+(b.y-a.y)*t)) hit++; } f.push(hit/39); }
-      return 0.6 * f.reduce((s,v) => s+v, 0) / 4 + 0.4 * Math.min(...f); };
-    const polyArea = (q) => Math.abs(q.reduce((s,p,i) => { const n = q[(i+1)%4]; return s + p.x*n.y - n.x*p.y; }, 0)) / 2;
-    // Plusieurs façons de séparer le livre du fond : contours (deux réglages) et contraste (clair sur foncé, foncé sur clair).
+    const src = keep(cv.imread(cnv)), rgb = keep(new cv.Mat()); cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);
+    const blur = keep(new cv.Mat()); cv.GaussianBlur(rgb, blur, new cv.Size(5,5), 0);
+    const lab = keep(new cv.Mat()); cv.cvtColor(blur, lab, cv.COLOR_RGB2Lab);
+    const gray = keep(new cv.Mat()); cv.cvtColor(blur, gray, cv.COLOR_RGB2GRAY);
+    const L = lab.data;
+    // Gradient couleur (tenseur de structure sur L, a, b) : voit aussi un bord entre deux couleurs de même luminosité.
+    const ch = keep(new cv.MatVector()); cv.split(lab, ch);
+    const n = W * H, gxx = new Float32Array(n), gyy = new Float32Array(n), gxy = new Float32Array(n);
+    [1, 1.6, 1.6].forEach((wt, c) => {
+      const gx = keep(new cv.Mat()), gy = keep(new cv.Mat()), m = ch.get(c); keep(m);
+      cv.Sobel(m, gx, cv.CV_32F, 1, 0, 3); cv.Sobel(m, gy, cv.CV_32F, 0, 1, 3);
+      const X = gx.data32F, Y = gy.data32F, w2 = wt * wt;
+      for(let i = 0; i < n; i++){ gxx[i] += X[i]*X[i]*w2; gyy[i] += Y[i]*Y[i]*w2; gxy[i] += X[i]*Y[i]*w2; }
+    });
+    const mag = new Float32Array(n), ori = new Float32Array(n);
+    for(let i = 0; i < n; i++){
+      const a = gxx[i], c = gyy[i], b = gxy[i], tr = a + c, det = Math.sqrt((a-c)*(a-c) + 4*b*b);
+      mag[i] = Math.sqrt(Math.max(0, (tr + det) / 2)); ori[i] = 0.5 * Math.atan2(2*b, a - c);   // direction du gradient
+    }
+    const sorted = Float32Array.from(mag).sort(), gRef = Math.max(40, sorted[Math.floor(n * 0.9)]);   // « bord net » = 10 % les plus forts
+    // Un point d'un côté est « sur un bord » si le gradient est fort ET perpendiculaire au côté (tolérance 1-2 px).
+    const edgeAt = (x, y, nx, ny) => {
+      let bestv = 0;
+      for(const o of [0, -1, 1]){
+        const X = Math.round(x + nx*o), Y = Math.round(y + ny*o); if(X < 1 || Y < 1 || X >= W-1 || Y >= H-1) continue;
+        const i = Y*W + X, al = Math.abs(Math.cos(ori[i]) * nx + Math.sin(ori[i]) * ny);
+        const v = Math.min(1, mag[i] / gRef) * Math.max(0, (al - 0.75) / 0.25); if(v > bestv) bestv = v;
+      }
+      return bestv;
+    };
+    const labAt = (x, y) => { const X = Math.min(W-1, Math.max(0, Math.round(x))), Y = Math.min(H-1, Math.max(0, Math.round(y))), i = (Y*W + X)*3; return [L[i], L[i+1], L[i+2]]; };
+    const dlt = Math.max(3, diag * 0.012);
+    // Note d'un côté : appui sur un bord réel + contraste de couleur entre intérieur et extérieur.
+    const sideQ = (a, b, cx, cy, N = 28) => {
+      const len = Math.hypot(b.x-a.x, b.y-a.y) || 1; let nx = -(b.y-a.y)/len, ny = (b.x-a.x)/len;
+      const mx = (a.x+b.x)/2, my = (a.y+b.y)/2; if((cx-mx)*nx + (cy-my)*ny < 0){ nx = -nx; ny = -ny; }   // normale vers l'intérieur
+      // Contraste : couleur moyenne d'une bande intérieure contre une bande extérieure, par tronçons
+      // (une texture uniforme, tapis ou bois, a la même moyenne des deux côtés même si elle est très contrastée).
+      let sup = 0, hits = 0; const S = 4, sin = [], sout = [];
+      for(let k = 0; k < S; k++){ sin.push([0,0,0,0]); sout.push([0,0,0,0]); }
+      for(let k = 0; k < N; k++){
+        const t = 0.06 + 0.88 * k / (N-1), x = a.x + (b.x-a.x)*t, y = a.y + (b.y-a.y)*t, sec = Math.min(S-1, Math.floor(k * S / N));
+        const e = edgeAt(x, y, nx, ny); sup += e; if(e > 0.45) hits++;
+        for(const [acc, sg] of [[sin, 1], [sout, -1]]) for(const f of [1, 2]){
+          const X = x + sg*nx*dlt*f, Y = y + sg*ny*dlt*f; if(X < 0 || Y < 0 || X >= W || Y >= H) continue;
+          const p = labAt(X, Y), r = acc[sec]; r[0] += p[0]; r[1] += p[1]; r[2] += p[2]; r[3]++;
+        }
+      }
+      const dif = []; for(let k = 0; k < S; k++){ const u = sin[k], v = sout[k]; if(u[3] && v[3] > 2) dif.push(Math.hypot(u[0]/u[3]-v[0]/v[3], 1.4*(u[1]/u[3]-v[1]/v[3]), 1.4*(u[2]/u[3]-v[2]/v[3]))); }
+      dif.sort((u, v) => u - v);
+      const c = dif.length >= 2 ? Math.min(1, dif[Math.floor((dif.length - 1) / 2)] / 18) : 0;
+      return { s: sup / N, cov: hits / N, c };
+    };
+    // Filtre géométrique : convexe, angles proches de 90°, côtés opposés comparables, proportions de livre.
+    const shape = (q) => {
+      if(q.some(p => !p || p.x < -W*0.04 || p.y < -H*0.04 || p.x > W*1.04 || p.y > H*1.04)) return 0;   // un coin peut dépasser un peu du cadre
+      const fr = polyArea(q) / area; if(fr < 0.06 || fr > 0.97) return 0;
+      let sgn = 0, dev = 0;
+      for(let i = 0; i < 4; i++){
+        const p0 = q[(i+3)%4], p1 = q[i], p2 = q[(i+1)%4];
+        const ux = p0.x-p1.x, uy = p0.y-p1.y, vx = p2.x-p1.x, vy = p2.y-p1.y, cr = ux*vy - uy*vx;
+        if(sgn && Math.sign(cr) !== sgn) return 0; sgn = Math.sign(cr) || sgn;
+        const ang = Math.acos(Math.max(-1, Math.min(1, (ux*vx + uy*vy) / (Math.hypot(ux,uy) * Math.hypot(vx,vy) || 1)))) * 180 / Math.PI;
+        if(ang < 55 || ang > 125) return 0; dev += Math.abs(ang - 90);
+      }
+      const d = (a, b) => Math.hypot(a.x-b.x, a.y-b.y);
+      const s = [d(q[0],q[1]), d(q[1],q[2]), d(q[2],q[3]), d(q[3],q[0])];
+      const r1 = Math.min(s[0], s[2]) / Math.max(s[0], s[2]), r2 = Math.min(s[1], s[3]) / Math.max(s[1], s[3]);
+      if(r1 < 0.6 || r2 < 0.6) return 0;
+      const asp = (s[0] + s[2]) / (s[1] + s[3]); if(asp < 0.3 || asp > 3.3) return 0;
+      return (1 / (1 + Math.pow(dev / 4 / 18, 2))) * Math.sqrt(r1 * r2) ** 0.5 * Math.min(1, Math.sqrt(fr / 0.2)) ** 0.5;
+    };
+    const score = (q) => {
+      const g = shape(q); if(!g) return null;
+      const cx = (q[0].x+q[1].x+q[2].x+q[3].x)/4, cy = (q[0].y+q[1].y+q[2].y+q[3].y)/4;
+      const sides = [0,1,2,3].map(i => sideQ(q[i], q[(i+1)%4], cx, cy));
+      const per = sides.map(v => 0.55 * (0.5*v.s + 0.5*v.cov) + 0.45 * v.c);
+      const mean = per.reduce((a, b) => a + b, 0) / 4, low = Math.min(...per);
+      // On vise le livre en prenant la photo : il est en général au centre de l'image.
+      const off = Math.hypot(cx - W/2, cy - H/2) / (diag / 2), ctr = 1 - 0.35 * Math.min(1, off / 0.5);
+      return { q, sc: (0.6 * mean + 0.4 * low) * g * ctr, low, mean };
+    };
+    const cands = [];
+    const add = (q) => { if(q && q.length === 4 && q.every(Boolean)){ const r = score(orderPts(q)); if(r) cands.push(r); } };
+    // 1) Droites : on cherche les bords rectilignes, puis on combine 2 paires de droites presque parallèles.
+    const ed = keep(new cv.Mat()), tmp = keep(new cv.Mat());
+    cv.Canny(gray, ed, 30, 90);
+    for(const c of [1, 2]){ const m = ch.get(c); keep(m); cv.Canny(m, tmp, 20, 60); cv.bitwise_or(ed, tmp, ed); }
+    const lines = keep(new cv.Mat());
+    cv.HoughLinesP(ed, lines, 1, Math.PI / 180, Math.round(mn * 0.08), mn * 0.1, mn * 0.025);
+    const segs = [];
+    for(let i = 0; i < lines.rows; i++){
+      const [x1, y1, x2, y2] = lines.data32S.slice(i*4, i*4+4), len = Math.hypot(x2-x1, y2-y1);
+      let th = Math.atan2(y2-y1, x2-x1); if(th < 0) th += Math.PI; if(th >= Math.PI) th -= Math.PI;
+      const rho = -Math.sin(th) * x1 + Math.cos(th) * y1;
+      segs.push({ th, rho, len, a: { x: x1, y: y1 }, b: { x: x2, y: y2 } });
+    }
+    segs.sort((u, v) => v.len - u.len);
+    const merged = [];
+    for(const s of segs){
+      const m = merged.find(m => { let dt = Math.abs(m.th - s.th); dt = Math.min(dt, Math.PI - dt);
+        const rho = -Math.sin(m.th) * (s.a.x+s.b.x)/2 + Math.cos(m.th) * (s.a.y+s.b.y)/2;
+        return dt < 0.05 && Math.abs(rho - m.rho) < diag * 0.012; });
+      if(m) m.len += s.len; else merged.push({ ...s });
+      if(merged.length >= 150) break;
+    }
+    // Un bord de livre sépare deux couleurs différentes : on classe les droites par longueur × contraste de part et d'autre.
+    for(const m of merged){
+      const len = Math.hypot(m.b.x-m.a.x, m.b.y-m.a.y) || 1, nx = -(m.b.y-m.a.y)/len, ny = (m.b.x-m.a.x)/len, con = [];
+      for(let k = 0; k < 16; k++){ const t = k/15, x = m.a.x + (m.b.x-m.a.x)*t, y = m.a.y + (m.b.y-m.a.y)*t;
+        const p = labAt(x + nx*dlt, y + ny*dlt), q = labAt(x - nx*dlt, y - ny*dlt); con.push(Math.hypot(p[0]-q[0], 1.4*(p[1]-q[1]), 1.4*(p[2]-q[2]))); }
+      con.sort((u, v) => u - v); m.rank = m.len * (0.3 + Math.min(1, con[8] / 22));
+    }
+    merged.sort((u, v) => v.rank - u.rank);
+    const top = merged.slice(0, 26).map(m => ({ ...m, p: m.a, d: { x: Math.cos(m.th), y: Math.sin(m.th) } }));
+    const pt2 = (m) => ({ x: m.p.x + m.d.x * 100, y: m.p.y + m.d.y * 100 });
+    const pairs = [];
+    for(let i = 0; i < top.length; i++) for(let j = i+1; j < top.length; j++){
+      const A = top[i], B = top[j]; let dt = Math.abs(A.th - B.th); dt = Math.min(dt, Math.PI - dt); if(dt > 0.45) continue;
+      const sep = Math.abs(-Math.sin(A.th) * B.p.x + Math.cos(A.th) * B.p.y - (-Math.sin(A.th) * A.p.x + Math.cos(A.th) * A.p.y));
+      if(sep < mn * 0.15) continue;
+      let th = (A.th + B.th) / 2; if(Math.abs(A.th - B.th) > Math.PI / 2) th = (th + Math.PI / 2) % Math.PI;
+      pairs.push({ A, B, th });
+    }
+    for(let i = 0; i < pairs.length; i++) for(let j = i+1; j < pairs.length; j++){
+      const P = pairs[i], Q = pairs[j]; let dt = Math.abs(P.th - Q.th); dt = Math.min(dt, Math.PI - dt);
+      if(dt < Math.PI / 2 - 0.6) continue;                         // les deux paires doivent être à peu près perpendiculaires
+      if(P.A === Q.A || P.A === Q.B || P.B === Q.A || P.B === Q.B) continue;
+      const c = [inter(P.A.p, pt2(P.A), Q.A.p, pt2(Q.A)), inter(Q.A.p, pt2(Q.A), P.B.p, pt2(P.B)), inter(P.B.p, pt2(P.B), Q.B.p, pt2(Q.B)), inter(Q.B.p, pt2(Q.B), P.A.p, pt2(P.A))];
+      add(c);
+    }
+    // 2) Zones : contours, seuillage clair/foncé, et « tout ce qui n'a pas la couleur du fond » (bords de l'image).
     const masks = [];
-    for(const [t1, t2, ks] of [[30,100,5],[15,50,11]]){ const m = keep(new cv.Mat()); cv.Canny(gray, m, t1, t2); cv.morphologyEx(m, m, cv.MORPH_CLOSE, rect(ks)); masks.push(m); }
+    for(const [t1, t2, ks] of [[30,100,5],[15,50,11]]){ const m = keep(new cv.Mat()); cv.Canny(gray, m, t1, t2); cv.morphologyEx(m, m, cv.MORPH_CLOSE, K(ks)); masks.push(m); }
     for(const inv of [false, true]){ const m = keep(new cv.Mat());
       cv.threshold(gray, m, 0, 255, (inv ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY) + cv.THRESH_OTSU);
-      cv.morphologyEx(m, m, cv.MORPH_OPEN, rect(7)); cv.morphologyEx(m, m, cv.MORPH_CLOSE, rect(7)); masks.push(m); }
+      cv.morphologyEx(m, m, cv.MORPH_OPEN, K(7)); cv.morphologyEx(m, m, cv.MORPH_CLOSE, K(7)); masks.push(m); }
+    {
+      const band = Math.max(4, Math.round(mn * 0.04)), bs = [];
+      for(let y = 0; y < H; y += 2) for(let x = 0; x < W; x += 2) if(x < band || y < band || x >= W-band || y >= H-band){ const i = (y*W+x)*3; bs.push([L[i], L[i+1], L[i+2]]); }
+      const med = [0,1,2].map(c => { const v = bs.map(p => p[c]).sort((u, w) => u - w); return v[v.length >> 1]; });
+      const dm = keep(new cv.Mat(H, W, cv.CV_8UC1)), D = dm.data;
+      for(let i = 0; i < n; i++){ const j = i*3; D[i] = Math.min(255, Math.hypot(L[j]-med[0], 1.5*(L[j+1]-med[1]), 1.5*(L[j+2]-med[2])) * 2); }
+      const m = keep(new cv.Mat()); cv.threshold(dm, m, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+      cv.morphologyEx(m, m, cv.MORPH_OPEN, K(5)); cv.morphologyEx(m, m, cv.MORPH_CLOSE, K(15)); masks.push(m);
+    }
     for(const m of masks){
       const cnts = keep(new cv.MatVector()), hier = keep(new cv.Mat());
       cv.findContours(m, cnts, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
       for(let i = 0; i < cnts.size(); i++){
         const c = keep(cnts.get(i)), hull = keep(new cv.Mat()); cv.convexHull(c, hull);
-        const a = cv.contourArea(hull); if(a < area * 0.12 || a > area * 0.97) continue;
-        const peri = cv.arcLength(hull, true), hp = [], cands = [];
+        const a = cv.contourArea(hull); if(a < area * 0.06 || a > area * 0.97) continue;
+        const peri = cv.arcLength(hull, true), hp = [];
         for(let j = 0; j < hull.rows; j++) hp.push({ x: hull.data32S[j*2], y: hull.data32S[j*2+1] });
         for(const eps of [0.015, 0.025, 0.04, 0.06, 0.08]){
           const ap = keep(new cv.Mat()); cv.approxPolyDP(hull, ap, eps * peri, true);
-          if(ap.rows === 4){ const d = ap.data32S; cands.push(orderPts([0,1,2,3].map(k => ({ x: d[k*2], y: d[k*2+1] })))); }
+          if(ap.rows === 4){ const d = ap.data32S; add([0,1,2,3].map(k => ({ x: d[k*2], y: d[k*2+1] }))); }
         }
-        cands.push(orderPts(hp));
-        cands.push(orderPts(cv.RotatedRect.points(cv.minAreaRect(hull)).map(p => ({ x: p.x, y: p.y }))));
-        for(const q of cands){
-          if(polyArea(q) < area * 0.12) continue;
-          const sc = support(q); if(sc > bestScore){ bestScore = sc; best = q; }
-        }
+        add(orderPts(hp));
+        add(cv.RotatedRect.points(cv.minAreaRect(hull)).map(p => ({ x: p.x, y: p.y })));
       }
     }
-    // Affinage : chaque côté est déplacé (ses deux extrémités, perpendiculairement) pour coller au bord réel le plus net,
-    // puis les coins sont recalculés comme intersections des côtés. Rattrape un coin mal placé quand un bord est peu visible.
-    if(best && bestScore >= 0.3){
-      const D = Math.round(Math.max(W, H) * 0.08);
-      const sideScore = (a, b) => { let hit = 0; for(let k = 2; k < 38; k++){ const t = k/40; if(onEdge(a.x+(b.x-a.x)*t, a.y+(b.y-a.y)*t)) hit++; } return hit/36; };
-      const inter = (p1, p2, p3, p4) => { const d = (p1.x-p2.x)*(p3.y-p4.y) - (p1.y-p2.y)*(p3.x-p4.x); if(Math.abs(d) < 1e-6) return null;
-        const a1 = p1.x*p2.y - p1.y*p2.x, a2 = p3.x*p4.y - p3.y*p4.x; return { x: (a1*(p3.x-p4.x) - (p1.x-p2.x)*a2)/d, y: (a1*(p3.y-p4.y) - (p1.y-p2.y)*a2)/d }; };
-      let q = best;
+    if(!cands.length) return null;
+    // Affinage : chaque côté glisse (ses deux bouts, perpendiculairement) pour coller au bord le plus net ; coins = intersections.
+    const D = Math.round(Math.max(W, H) * 0.03);
+    const refine = (cand) => {
+      let cur = cand;
       for(let pass = 0; pass < 2; pass++){
-        const sides = [];
+        const q = cur.q, cx = (q[0].x+q[1].x+q[2].x+q[3].x)/4, cy = (q[0].y+q[1].y+q[2].y+q[3].y)/4, sides = [];
         for(let i = 0; i < 4; i++){
           const a = q[i], b = q[(i+1)%4], len = Math.hypot(b.x-a.x, b.y-a.y) || 1, nx = -(b.y-a.y)/len, ny = (b.x-a.x)/len;
-          let bs = sideScore(a, b), ba = a, bb = b;
+          const f = (a2, b2) => { const v = sideQ(a2, b2, cx, cy, 20); return 0.5*v.s + 0.5*v.cov; };
+          let bs = f(a, b), ba = a, bb = b;
           for(let da = -D; da <= D; da += 2) for(let db = -D; db <= D; db += 2){
-            const a2 = { x: a.x+nx*da, y: a.y+ny*da }, b2 = { x: b.x+nx*db, y: b.y+ny*db }, sc = sideScore(a2, b2);
-            if(sc > bs + 0.02){ bs = sc; ba = a2; bb = b2; }
+            const a2 = { x: a.x+nx*da, y: a.y+ny*da }, b2 = { x: b.x+nx*db, y: b.y+ny*db }, sc = f(a2, b2);
+            if(sc > bs + 0.03){ bs = sc; ba = a2; bb = b2; }
           }
           sides.push([ba, bb]);
         }
         const nq = [0,1,2,3].map(i => inter(...sides[(i+3)%4], ...sides[i]));
-        if(nq.some(p => !p || p.x < -W*0.05 || p.y < -H*0.05 || p.x > W*1.05 || p.y > H*1.05) || polyArea(nq) < area * 0.12) break;
-        q = nq;
+        const r = nq.every(Boolean) && score(orderPts(nq));
+        if(!r || r.sc <= cur.sc) break;
+        cur = r;
       }
-      const sq = support(q); if(sq >= bestScore - 0.02){ best = q; bestScore = Math.max(bestScore, sq); }
+      return cur;
+    };
+    cands.sort((u, v) => v.sc - u.sc);
+    // On affine les meilleurs candidats différents (un candidat décalé de 1-2 px est mal noté avant affinage).
+    const distinct = [];
+    for(const c of cands){ if(distinct.length >= 6) break;
+      if(distinct.every(d => Math.max(...d.q.map((p, i) => Math.hypot(p.x-c.q[i].x, p.y-c.q[i].y))) > diag * 0.02)) distinct.push(c); }
+    distinct.forEach(c => { const r = refine(c); if(r !== c) cands.push(r); });
+    cands.sort((u, v) => v.sc - u.sc);
+    best = cands[0]; const topSc = best.sc;
+    // Préférer le rectangle extérieur : un cadre ou une illustration à l'intérieur de la couverture est aussi un rectangle.
+    const tol = diag * 0.02;   // un coin posé sur le bord du grand rectangle compte comme dedans
+    const inside = (p, q) => { const cx = (q[0].x+q[1].x+q[2].x+q[3].x)/4, cy = (q[0].y+q[1].y+q[2].y+q[3].y)/4;
+      for(let i = 0; i < 4; i++){ const a = q[i], b = q[(i+1)%4], len = Math.hypot(b.x-a.x, b.y-a.y) || 1;
+        const side = (x, y) => ((b.x-a.x)*(y-a.y) - (b.y-a.y)*(x-a.x)) / len;
+        if(side(p.x, p.y) * Math.sign(side(cx, cy)) < -tol) return false; }
+      return true; };
+    // … mais seulement si la bande ajoutée ressemble au livre et pas au fond (sinon on avalerait la table ou le carton).
+    const addsBackground = (inner, outer) => {
+      const cx = (outer[0].x+outer[1].x+outer[2].x+outer[3].x)/4, cy = (outer[0].y+outer[1].y+outer[2].y+outer[3].y)/4;
+      for(let i = 0; i < 4; i++){
+        const a = outer[i], b = outer[(i+1)%4], c = inner[i], d = inner[(i+1)%4], len = Math.hypot(b.x-a.x, b.y-a.y) || 1;
+        let nx = -(b.y-a.y)/len, ny = (b.x-a.x)/len; if((cx-(a.x+b.x)/2)*nx + (cy-(a.y+b.y)/2)*ny < 0){ nx = -nx; ny = -ny; }
+        const gap = ((c.x+d.x)/2 - (a.x+b.x)/2) * nx + ((c.y+d.y)/2 - (a.y+b.y)/2) * ny;
+        if(gap < diag * 0.03) continue;                                   // ce côté ne bouge presque pas
+        const dif = [];
+        for(let sec = 0; sec < 4; sec++){ const m = [0,0,0], o = [0,0,0]; let nm = 0, no = 0;
+          for(let k = 0; k < 6; k++){ const t = 0.1 + 0.8 * (sec*6 + k) / 23;
+            const P = { x: a.x+(b.x-a.x)*t, y: a.y+(b.y-a.y)*t }, Q = { x: c.x+(d.x-c.x)*t, y: c.y+(d.y-c.y)*t };
+            for(const f of [0.35, 0.5, 0.65]){ const v = labAt(P.x+(Q.x-P.x)*f, P.y+(Q.y-P.y)*f); m[0]+=v[0]; m[1]+=v[1]; m[2]+=v[2]; nm++; }
+            const X = P.x - nx*dlt*2, Y = P.y - ny*dlt*2; if(X >= 0 && Y >= 0 && X < W && Y < H){ const v = labAt(X, Y); o[0]+=v[0]; o[1]+=v[1]; o[2]+=v[2]; no++; } }
+          if(no > 2) dif.push(Math.hypot(m[0]/nm-o[0]/no, 1.4*(m[1]/nm-o[1]/no), 1.4*(m[2]/nm-o[2]/no))); }
+        dif.sort((u, v) => u - v);
+        if(dif.length >= 2 && dif[Math.floor((dif.length-1)/2)] < 16) return true;
+      }
+      return false;
+    };
+    for(let changed = true; changed; ){
+      changed = false;
+      for(const c of cands){
+        if(c === best || c.sc < topSc * 0.9 || c.low < best.low * 0.8) continue;
+        const grow = polyArea(c.q) / polyArea(best.q);
+        if(grow > 1.15 && best.q.every(p => inside(p, c.q)) && !addsBackground(best.q, c.q)){ best = c; changed = true; break; }
+      }
     }
   } finally { mats.forEach(m => { try { m.delete(); } catch(_){} }); }
-  if(!best || bestScore < 0.45) return null;
-  return best.map(p => ({ x: Math.min(1, Math.max(0, p.x / W)), y: Math.min(1, Math.max(0, p.y / H)) }));
+  if(!best || best.sc < 0.3 || best.low < 0.18) return null;
+  return best.q.map(p => ({ x: Math.min(1, Math.max(0, p.x / W)), y: Math.min(1, Math.max(0, p.y / H)) }));
 }
 function solve8(A, b){
   const n = 8, M = A.map((r,i) => [...r, b[i]]);
